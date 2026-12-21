@@ -450,7 +450,21 @@ test('cloud profile initialization keeps an existing name and rejects foreign ca
     assert.equal(writes[0].name, existing ? undefined : 'Current Name');
     assert.equal(writes[0].degree, existing ? undefined : '');
     assert.equal(writes[0].year, existing ? undefined : '');
+    assert.equal(writes[0].ageBand, undefined);
   }
+  const adultWrites = [];
+  const adultDependencies = {
+    createContext: () => null,
+    isProfileCacheForUser,
+    readProfileSnapshot: () => ({}),
+    doc: () => 'users/adult-user',
+    getDoc: async () => ({ exists: () => true, data: () => ({ name: 'Returning Student', degree: 'B.Tech', year: '2nd Year' }) }),
+    serverTimestamp: () => 'server-timestamp',
+    setDoc: async (_path, data) => adultWrites.push(data),
+  };
+  const ensureAdult = new Function(...Object.keys(adultDependencies), `${source}; return ensureUserProfile;`)(...Object.values(adultDependencies));
+  await ensureAdult({}, { uid: 'adult-user', email: 'adult@gmail.com', displayName: 'Returning Student', providerData: [{ providerId: 'google.com' }] }, { ageBand: '18-plus' });
+  assert.equal(adultWrites[0].ageBand, '18-plus');
 });
 
 async function settingsPreferences({ publicPage = false, statusResponse, statusResponses, updateResponse, tokenResponse } = {}) {
@@ -1139,4 +1153,113 @@ test('a failed profile save does not submit optional email consent or continue',
   assert.match(runtime.render().error, /Could not save your profile/);
   assert.deepEqual(runtime.destinations, []);
   assert.equal(runtime.requests.length, 0);
+});
+
+async function studyGuideRuntime({ user = { uid: 'student-a', getIdToken: async () => 'token-1' }, authLoading = false, slug = 'frontend', docUrl = '/data/docs/frontend/fe_internet_web_basics.md', fetchImpl } = {}) {
+  const fullSource = await fs.readFile(new URL('../../app/roadmap/[slug]/GameMap.jsx', import.meta.url), 'utf8');
+  const start = fullSource.indexOf('function StudyGuideDrawer(');
+  const endMatch = /\r?\n  return \(/.exec(fullSource.slice(start));
+  const end = endMatch ? start + endMatch.index : -1;
+  assert.ok(start !== -1 && end > start, 'Expected StudyGuideDrawer source');
+  assert.match(fullSource.slice(end), /status === 'eligibility'[\s\S]*?<Link href=\{onboardingUrl\}/);
+  const source = fullSource.slice(start, end);
+  const values = [];
+  let hookIndex = 0;
+  let effects = [];
+  const cleanups = [];
+  const timeouts = new Map();
+  let timerId = 0;
+  const dependencies = {
+    useRef: initial => {
+      const idx = hookIndex++;
+      if (!(idx in values)) values[idx] = { current: initial };
+      return values[idx];
+    },
+    useState: initial => {
+      const idx = hookIndex++;
+      if (!(idx in values)) values[idx] = typeof initial === 'function' ? initial() : initial;
+      return [values[idx], value => { values[idx] = typeof value === 'function' ? value(values[idx]) : value; }];
+    },
+    useMemo: fn => fn(),
+    useSyncExternalStore: (_sub, _snap, serverSnap) => serverSnap(),
+    subscribeCompactRoadmap: () => () => {},
+    getCompactRoadmapSnapshot: () => false,
+    getCompactRoadmapServerSnapshot: () => false,
+    getStudyGuideResources: () => ({ videos: [], links: [] }),
+    useEffect: fn => { effects.push(fn); },
+    document: { activeElement: null, body: { style: { overflow: '' } } },
+    setTimeout: (fn, ms) => { const id = ++timerId; timeouts.set(id, { fn, ms }); return id; },
+    clearTimeout: id => timeouts.delete(id),
+    marked: { parse: text => `<h2>Overview</h2><p>${text.replace(/^#+\s*/, '')}</p>` },
+    DOMPurify: {
+      sanitize: html => ({
+        innerHTML: html,
+        textContent: html.replace(/<[^>]+>/g, ' '),
+        querySelectorAll: () => [{ id: '', tabIndex: 0, textContent: 'Overview', tagName: 'H2' }],
+      }),
+    },
+    fetch: fetchImpl || (async () => ({ ok: true, status: 200, text: async () => '## Overview\nHello study guide content.' })),
+    AbortController,
+  };
+  const renderDrawer = new Function(...Object.keys(dependencies), `${source}; return { status, guide, loginUrl, onboardingUrl }; }; return StudyGuideDrawer;`)(...Object.values(dependencies));
+  const render = () => {
+    hookIndex = 0;
+    effects = [];
+    values[0] = { current: { showModal() {}, close() {} } };
+    return renderDrawer({ node: { docUrl, resources: [], topicName: 'HTTP', roadmapTitle: 'Frontend' }, slug, user, onClose() {}, onToggleComplete() {}, authLoading, savingProgress: false, progressNotice: '' });
+  };
+  render();
+  for (const effect of effects) cleanups.push(effect());
+  await settle();
+  await settle();
+  return {
+    render,
+    timeouts,
+    expireTimeout: async () => {
+      for (const [id, timer] of [...timeouts]) {
+        timeouts.delete(id);
+        timer.fn();
+      }
+      await settle();
+      await settle();
+    },
+    cleanup: () => cleanups.forEach(fn => fn?.()),
+  };
+}
+
+test('StudyGuideDrawer differentiates guest login, age-declaration 403, token refresh, timeout and valid markdown', async () => {
+  const guest = await studyGuideRuntime({ user: null });
+  assert.equal(guest.render().status, 'login');
+  assert.equal(guest.render().loginUrl, '/auth?next=%2Froadmap%2Ffrontend');
+  guest.cleanup();
+
+  const minor = await studyGuideRuntime({
+    fetchImpl: async () => ({ ok: false, status: 403, json: async () => ({ code: 'AGE_DECLARATION_REQUIRED', error: 'Confirm your age in your profile to continue.' }) }),
+  });
+  assert.equal(minor.render().status, 'eligibility');
+  assert.equal(minor.render().onboardingUrl, '/onboarding?next=%2Froadmap%2Ffrontend');
+  assert.match(minor.render().guide.error, /Confirm your age/);
+  minor.cleanup();
+
+  const refreshCalls = [];
+  const refreshed = await studyGuideRuntime({
+    user: { uid: 'student-a', getIdToken: async (force = false) => { refreshCalls.push(force); return force ? 'fresh-token' : 'stale-token'; } },
+    fetchImpl: async (_url, opts) => opts.headers.Authorization === 'Bearer stale-token'
+      ? { ok: false, status: 401 }
+      : { ok: true, status: 200, text: async () => '## Overview\nLoaded after refresh.' },
+  });
+  assert.deepEqual(refreshCalls, [false, true]);
+  assert.equal(refreshed.render().status, 'ready');
+  assert.equal(refreshed.render().guide.outline.length, 1);
+  refreshed.cleanup();
+
+  const stalled = await studyGuideRuntime({
+    fetchImpl: (_url, opts) => new Promise((_resolve, reject) => {
+      opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+    }),
+  });
+  await stalled.expireTimeout();
+  assert.equal(stalled.render().status, 'error');
+  assert.match(stalled.render().guide.error, /timed out/i);
+  stalled.cleanup();
 });

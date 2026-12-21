@@ -40,6 +40,50 @@ test('authenticated guide responses cannot be reused from browser or CDN caches'
   for (const [header, value] of Object.entries(PRIVATE_RESPONSE_HEADERS)) assert.equal(response.headers.get(header), value);
 });
 
+test('study guide route reports age eligibility, rate-limit outages and deletion locks without decrypting', async () => {
+  const source = await strippedSource('app/api/docs/[slug]/[topicId]/route.js');
+  const context = { params: Promise.resolve({ slug: 'web', topicId: 'topic' }) };
+  const makeRoute = (overrides = {}) => {
+    let decryptions = 0;
+    const get = vm.runInNewContext(`${source}; decryptSBV1 = decryptSynthetic; GET;`, {
+      Buffer, NextResponse: class extends Response { static json = Response.json; }, PRIVATE_RESPONSE_HEADERS,
+      process: { cwd: () => '/synthetic', env: { DOCS_ENCRYPTION_KEY: 'ab'.repeat(32) } },
+      console, createHash: crypto.createHash, join: (...parts) => parts.join('/'), existsSync: () => true,
+      getFirebaseAdminAuth: () => ({ verifyIdToken: async () => ({ uid: 'student' }) }),
+      getFirebaseAdminFirestore: () => ({}), assertAdultStudent: async () => {}, StudentEligibilityError,
+      getClientAddress: () => '127.0.0.1', checkServerRateLimit: async () => ({ allowed: true }),
+      decryptSynthetic: () => { decryptions++; return '# Synthetic guide'; },
+      ...overrides,
+    });
+    return { call: () => get(new Request('https://skillbun.tech/api/docs/web/topic', { headers: { authorization: 'Bearer synthetic' } }), context), decryptions: () => decryptions };
+  };
+
+  const minor = makeRoute({
+    assertAdultStudent: async () => { throw new StudentEligibilityError('Confirm your age in your profile to continue.'); },
+  });
+  const minorRes = await minor.call();
+  assert.equal(minorRes.status, 403);
+  assert.equal((await minorRes.json()).code, 'AGE_DECLARATION_REQUIRED');
+  assert.equal(minor.decryptions(), 0);
+  for (const [header, value] of Object.entries(PRIVATE_RESPONSE_HEADERS)) assert.equal(minorRes.headers.get(header), value);
+
+  const deleting = makeRoute({
+    getFirebaseAdminAuth: () => ({ verifyIdToken: async () => { throw Object.assign(new Error('Deleting'), { code: 'auth/account-deleting', status: 409 }); } }),
+  });
+  const deletingRes = await deleting.call();
+  assert.equal(deletingRes.status, 409);
+  assert.equal(deleting.decryptions(), 0);
+
+  const outage = makeRoute({
+    checkServerRateLimit: async () => { throw new Error('Distributed rate limiting is unavailable.'); },
+  });
+  const outageRes = await outage.call();
+  assert.equal(outageRes.status, 503);
+  assert.equal((await outageRes.json()).code, 'RATE_LIMIT_UNAVAILABLE');
+  assert.equal(outage.decryptions(), 0);
+  for (const [header, value] of Object.entries(PRIVATE_RESPONSE_HEADERS)) assert.equal(outageRes.headers.get(header), value);
+});
+
 function database(seed = {}) {
   const records = new Map(Object.entries(seed));
   let tail = Promise.resolve();

@@ -498,7 +498,7 @@ function AuthForm() {
     setSubmitting(true);
 
     try {
-      await signInWithGoogle();
+      await signInWithGoogle({ ageBand: '18-plus' });
       setPassword('');
       setVerificationCode('');
       setSignupChallenge(null);

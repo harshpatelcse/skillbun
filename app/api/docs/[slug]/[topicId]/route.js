@@ -59,6 +59,16 @@ function normalizeEncryptionKey(value) {
   return (value || '').trim().replace(/^['"]|['"]$/g, '')
 }
 
+function jsonError(payload, status, extraHeaders = {}) {
+  return NextResponse.json(payload, {
+    status,
+    headers: {
+      ...PRIVATE_RESPONSE_HEADERS,
+      ...extraHeaders,
+    },
+  })
+}
+
 function decryptSBV1(filePath, encryptionKey, fileIdentity) {
   const data = readFileSync(filePath)
 
@@ -114,7 +124,7 @@ export async function GET(request, { params }) {
     !/^[a-zA-Z0-9_-]+$/.test(slug) ||
     !/^[a-zA-Z0-9_-]+$/.test(topicId)
   ) {
-    return NextResponse.json({ error: 'Invalid parameters' }, { status: 400 })
+    return jsonError({ error: 'Invalid parameters' }, 400)
   }
 
   // Auth check
@@ -122,9 +132,9 @@ export async function GET(request, { params }) {
   const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null
 
   if (!idToken) {
-    return NextResponse.json(
-      { error: 'Authentication required. Please log in to access study guides.' },
-      { status: 401 }
+    return jsonError(
+      { error: 'Authentication required. Please log in to access study guides.', code: 'UNAUTHORIZED' },
+      401
     )
   }
 
@@ -133,31 +143,67 @@ export async function GET(request, { params }) {
     const decodedToken = await getFirebaseAdminAuth().verifyIdToken(idToken)
     uid = decodedToken.uid || ''
   } catch (err) {
-    return NextResponse.json(
-      { error: 'Invalid or expired authentication token. Please log in again.' },
-      { status: 401 }
+    if (err?.code === 'auth/account-deleting' || err?.status === 409) {
+      return jsonError(
+        { error: err?.message || 'Account deletion is in progress or has completed.', code: err?.code || 'auth/account-deleting' },
+        409
+      )
+    }
+    const code = typeof err?.code === 'string' ? err.code : ''
+    const message = String(err?.message || '')
+    const isAuthError = !code || code.startsWith('auth/') || /token|credential|verify your email/i.test(message)
+    if (!isAuthError) {
+      return jsonError(
+        { error: 'Authentication service is temporarily unavailable. Please try again.', code: 'AUTH_UNAVAILABLE' },
+        503
+      )
+    }
+    return jsonError(
+      {
+        error: code === 'auth/email-not-verified'
+          ? 'Verify your email address before reading study guides.'
+          : 'Invalid or expired authentication token. Please log in again.',
+        code: code || 'UNAUTHORIZED',
+      },
+      401
     )
   }
 
   try { await assertAdultStudent(getFirebaseAdminFirestore(), uid); }
-  catch (error) { return NextResponse.json({ error: error instanceof StudentEligibilityError ? error.message : 'Student eligibility is temporarily unavailable.' }, { status: error instanceof StudentEligibilityError ? error.status : 503 }); }
+  catch (error) {
+    const isEligibility = error instanceof StudentEligibilityError
+    return jsonError(
+      {
+        error: isEligibility ? error.message : 'Student eligibility is temporarily unavailable.',
+        code: isEligibility ? error.code : 'ELIGIBILITY_UNAVAILABLE',
+      },
+      isEligibility ? error.status : 503
+    )
+  }
 
   // Rate limit check: prevent scraping attacks
   const address = getClientAddress(request)
-  const rateLimit = await checkServerRateLimit({
-    namespace: 'docsAccess',
-    subject: { uid, address },
-    limits: DOCS_RATE_LIMITS,
-    increment: true,
-  })
+  let rateLimit
+  try {
+    rateLimit = await checkServerRateLimit({
+      namespace: 'docsAccess',
+      subject: { uid, address },
+      limits: DOCS_RATE_LIMITS,
+      increment: true,
+    })
+  } catch (rateLimitError) {
+    console.error('Study guide rate limit check failed:', rateLimitError?.message || rateLimitError)
+    return jsonError(
+      { error: 'Study guide service is temporarily unavailable. Please try again.', code: 'RATE_LIMIT_UNAVAILABLE' },
+      503
+    )
+  }
 
   if (!rateLimit.allowed) {
-    return NextResponse.json(
-      { error: 'Study guide access rate limit exceeded. Please wait a moment.' },
-      {
-        status: 429,
-        headers: { 'Retry-After': String(Math.max(1, Math.ceil(rateLimit.retryAfterMs / 1000))) },
-      }
+    return jsonError(
+      { error: 'Study guide access rate limit exceeded. Please wait a moment.', code: 'RATE_LIMIT_EXCEEDED' },
+      429,
+      { 'Retry-After': String(Math.max(1, Math.ceil(rateLimit.retryAfterMs / 1000))) }
     )
   }
 
@@ -165,7 +211,7 @@ export async function GET(request, { params }) {
   const encryptionKey = normalizeEncryptionKey(process.env.DOCS_ENCRYPTION_KEY)
   if (!/^[a-fA-F0-9]{64}$/.test(encryptionKey)) {
     console.error('DOCS_ENCRYPTION_KEY is not configured')
-    return NextResponse.json({ error: 'Server configuration error' }, { status: 500 })
+    return jsonError({ error: 'Server configuration error', code: 'SERVER_CONFIG_ERROR' }, 500)
   }
 
   try {
@@ -175,7 +221,7 @@ export async function GET(request, { params }) {
     const filePath = join(process.cwd(), 'content', 'docs', shard, `${obfuscatedName}.sbv`)
 
     if (!existsSync(filePath)) {
-      return NextResponse.json({ error: 'Study guide not found' }, { status: 404 })
+      return jsonError({ error: 'Study guide not found', code: 'NOT_FOUND' }, 404)
     }
 
     const markdown = decryptSBV1(filePath, encryptionKey, fileIdentity)
@@ -190,9 +236,9 @@ export async function GET(request, { params }) {
     })
   } catch (err) {
     console.error('Error decrypting study guide:', err)
-    return NextResponse.json(
-      { error: 'Failed to load study guide. Please try again.' },
-      { status: 500 }
+    return jsonError(
+      { error: 'Failed to load study guide. Please try again.', code: 'INTERNAL_ERROR' },
+      500
     )
   }
 }

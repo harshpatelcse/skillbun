@@ -875,6 +875,7 @@ export default function GameMap({ roadmap, slug, initialTab }) {
         <StudyGuideDrawer
           key={selectedDocNode.docUrl}
           node={{ ...selectedDocNode, isDone: done(selectedDocNode.nodeId) }}
+          slug={slug}
           user={user}
           onClose={() => setSelectedDocNode(null)}
           onToggleComplete={() => toggle(selectedDocNode.nodeId)}
@@ -911,7 +912,7 @@ function ReaderIcon({ name, size = 20 }) {
   return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{ verticalAlign: 'middle', flexShrink: 0 }}><path d={paths[name] || paths.book} /></svg>;
 }
 
-function StudyGuideDrawer({ node, user, onClose, onToggleComplete, authLoading, savingProgress, progressNotice }) {
+function StudyGuideDrawer({ node, slug, user, onClose, onToggleComplete, authLoading, savingProgress, progressNotice }) {
   const dialogRef = useRef(null);
   const bodyRef = useRef(null);
   const articleRef = useRef(null);
@@ -921,13 +922,16 @@ function StudyGuideDrawer({ node, user, onClose, onToggleComplete, authLoading, 
   const [sandboxData, setSandboxData] = useState({ code: '', language: 'javascript' });
   const [retry, setRetry] = useState(0);
   const [saving, setSaving] = useState(false);
-  const [guide, setGuide] = useState({ status: 'loading', html: '', outline: [], owner: null });
+  const [guide, setGuide] = useState({ status: 'loading', html: '', outline: [], owner: null, error: '' });
   const compact = useSyncExternalStore(subscribeCompactRoadmap, getCompactRoadmapSnapshot, getCompactRoadmapServerSnapshot);
   const [outlineOpen, setOutlineOpen] = useState(null);
   const status = authLoading || guide.owner !== (user?.uid || null) ? 'loading' : guide.status;
   const { videos, links } = useMemo(() => getStudyGuideResources(node.resources), [node.resources]);
   const selectedVideo = videos.find(video => video.key === selectedVideoKey) || videos[0];
-  const loginUrl = `/auth?next=${encodeURIComponent(`/roadmap/${node.docUrl?.match(/\/data\/docs\/([^/]+)\//)?.[1] || ''}`)}`;
+  const roadmapSlug = slug || node.docUrl?.match(/\/data\/docs\/([^/]+)\//)?.[1] || '';
+  const roadmapPath = roadmapSlug ? `/roadmap/${roadmapSlug}` : '/roadmap';
+  const loginUrl = `/auth?next=${encodeURIComponent(roadmapPath)}`;
+  const onboardingUrl = `/onboarding?next=${encodeURIComponent(roadmapPath)}`;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -955,30 +959,75 @@ function StudyGuideDrawer({ node, user, onClose, onToggleComplete, authLoading, 
       if (authLoading) return;
       if (!user) { update({ status: 'login' }); return; }
       const match = node.docUrl?.match(/\/data\/docs\/([^/]+)\/([^/]+)\.md$/);
-      if (!match) { update({ status: 'error' }); return; }
+      if (!match) { update({ status: 'error', error: 'This study guide link is invalid.' }); return; }
+      let timedOut = false;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 20000);
       try {
-        const token = await user.getIdToken();
-        if (!active) return;
-        const response = await fetch(`/api/docs/${match[1]}/${match[2]}`, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store',
-          signal: controller.signal,
-        });
+        const fetchGuide = async (forceRefresh = false) => {
+          const token = await user.getIdToken(forceRefresh);
+          if (!active) return null;
+          return fetch(`/api/docs/${match[1]}/${match[2]}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+        };
+        let response = await fetchGuide(false);
+        if (!active || !response) return;
+        if (response.status === 401) {
+          response = await fetchGuide(true);
+          if (!active || !response) return;
+        }
         if (response.status === 401) { update({ status: 'login' }); return; }
-        if (!response.ok) throw new Error('Failed to load study guide');
+        if (!response.ok) {
+          const errorPayload = await response.json().catch(() => ({}));
+          const message = typeof errorPayload?.error === 'string' ? errorPayload.error : '';
+          const code = typeof errorPayload?.code === 'string' ? errorPayload.code : '';
+          if (response.status === 403 && (code === 'AGE_DECLARATION_REQUIRED' || /18 or above|confirm your age/i.test(message))) {
+            update({
+              status: 'eligibility',
+              error: message || 'SkillBun student accounts currently require age 18 or above. Confirm your age in your profile to continue.',
+            });
+            return;
+          }
+          update({
+            status: 'error',
+            error: message || 'Try again, or explore the supporting resources while you wait.',
+          });
+          return;
+        }
         const markdown = await response.text();
         if (!markdown.trim()) throw new Error('Empty study guide');
         if (!active) return;
-        const content = DOMPurify.sanitize(marked.parse(markdown), { RETURN_DOM: true });
+        const parsed = marked.parse(markdown);
+        const rawHtml = typeof parsed === 'string' ? parsed : await parsed;
+        const content = DOMPurify.sanitize(rawHtml, { RETURN_DOM: true });
+        if (!content) throw new Error('Failed to render study guide');
         const outline = Array.from(content.querySelectorAll('h2, h3')).map((heading, index) => {
           heading.id = `sk-guide-section-${index}`;
           heading.tabIndex = -1;
           return { id: heading.id, title: heading.textContent, level: heading.tagName };
         }).filter(heading => heading.title.trim());
-        const words = content.textContent.trim().split(/\s+/).length;
+        const plainText = (content.textContent || '').trim();
+        const words = plainText ? plainText.split(/\s+/).length : 0;
         update({ status: 'ready', html: content.innerHTML, outline, minutes: Math.max(1, Math.ceil(words / 200)) });
       } catch (error) {
-        if (error.name !== 'AbortError') update({ status: 'error' });
+        if (error?.name === 'AbortError' && !timedOut) return;
+        if (error?.code && String(error.code).startsWith('auth/')) {
+          update({ status: 'login' });
+          return;
+        }
+        update({
+          status: 'error',
+          error: timedOut
+            ? 'Loading this study guide timed out. Try again, or explore the supporting resources while you wait.'
+            : 'Try again, or explore the supporting resources while you wait.',
+        });
+      } finally {
+        clearTimeout(timeoutId);
       }
     }
     loadGuide();
@@ -1122,9 +1171,16 @@ function StudyGuideDrawer({ node, user, onClose, onToggleComplete, authLoading, 
                 <p>Log in to read the SkillBun study guide and save your learning progress. Videos and resource links are available to everyone.</p>
                 <div className="sk-reader-state-actions"><Link href={loginUrl} className="sk-btn-login">Log in to read this guide</Link><button type="button" onClick={() => { changePanel('resources'); tabRefs.current[1]?.focus(); }}>Explore resources <ReaderIcon name="external" size={16} /></button></div>
               </div>
+            ) : status === 'eligibility' ? (
+              <div className="sk-reader-state" role="status">
+                <div className="sk-reader-state-icon"><ReaderIcon name="lock" size={32} /></div>
+                <h3>Confirm your profile to read this guide</h3>
+                <p>{guide.error || 'SkillBun student accounts currently require age 18 or above. Confirm your age in your profile to continue.'}</p>
+                <div className="sk-reader-state-actions"><Link href={onboardingUrl} className="sk-btn-login">Confirm age &amp; complete profile</Link><button type="button" onClick={() => { changePanel('resources'); tabRefs.current[1]?.focus(); }}>Explore resources <ReaderIcon name="external" size={16} /></button></div>
+              </div>
             ) : status === 'error' ? (
               <div className="sk-reader-state" role="alert">
-                <div className="sk-reader-state-icon"><ReaderIcon name="book" size={32} /></div><h3>This guide couldn't load</h3><p>Try again, or explore the supporting resources while you wait.</p>
+                <div className="sk-reader-state-icon"><ReaderIcon name="book" size={32} /></div><h3>This guide couldn&apos;t load</h3><p>{guide.error || 'Try again, or explore the supporting resources while you wait.'}</p>
                 <div className="sk-reader-state-actions"><button type="button" className="sk-btn-login" onClick={() => setRetry(value => value + 1)}><ReaderIcon name="refresh" size={18} /> Try again</button><button type="button" onClick={() => { changePanel('resources'); tabRefs.current[1]?.focus(); }}>Explore resources</button></div>
               </div>
             ) : (

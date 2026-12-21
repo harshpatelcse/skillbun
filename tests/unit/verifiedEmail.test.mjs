@@ -36,6 +36,32 @@ test('API authentication requires authoritative verified-email claim and revocat
   assert.deepEqual(calls, [['signed-token', true]]);
 });
 
+test('token lifecycle verification configures Firestore preferRest before reading deletion markers', async () => {
+  const order = [];
+  const app = { name: 'skillbun-admin' };
+  const deps = {
+    cert: () => { throw new Error('Unexpected credential initialization'); },
+    getApps: () => [app],
+    initializeApp: () => { throw new Error('Unexpected Firebase initialization'); },
+    getFirestore: () => ({
+      settings(options) { order.push(['settings', options]); },
+      collection: () => ({ doc: () => ({ get: async () => { order.push(['get']); return { exists: false, data: () => ({}) }; } }) }),
+    }),
+    assertAccountActive,
+    getFirebaseAdminClientEmail: () => '',
+    getFirebaseAdminPrivateKey: () => '',
+    getFirebaseAdminProjectId: () => '',
+    loadFirebaseAuth: async () => ({ getAuth: () => ({ verifyIdToken: async () => ({ uid: 'verified-student', email_verified: true }) }) }),
+  };
+  const source = (await readFile(new URL('../../utils/server/firebaseAdmin.js', import.meta.url), 'utf8'))
+    .replace(/^import[\s\S]*?from ['"][^'"]+['"]\r?\n/gm, '')
+    .replaceAll("await import('firebase-admin/auth')", 'await loadFirebaseAuth()')
+    .replaceAll('export function ', 'function ');
+  const auth = new Function(...Object.keys(deps), `${source}; return getFirebaseAdminAuth();`)(...Object.values(deps));
+  await auth.verifyIdToken('signed-token');
+  assert.deepEqual(order, [['settings', { preferRest: true }], ['get']]);
+});
+
 test('unverified, missing and forged truthy verification claims cannot use authenticated APIs', async () => {
   for (const email_verified of [false, undefined, null, 'true', 1]) {
     const auth = await loadAdminWrapper({ verifyIdToken: async () => ({ uid: 'unverified', email_verified }) });

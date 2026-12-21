@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   sendEmailVerification,
@@ -119,7 +119,7 @@ function profileNeedsSetup(profile) {
   return !profile?.degree || !profile?.year || profile?.ageBand !== '18-plus';
 }
 
-async function ensureUserProfile(db, user) {
+async function ensureUserProfile(db, user, { ageBand } = {}) {
   const profileRef = doc(db, 'users', user.uid);
   const snapshot = await getDoc(profileRef);
   const localProfile = localProfileForMigration(user);
@@ -134,6 +134,8 @@ async function ensureUserProfile(db, user) {
     providers: getProviders(user),
     updatedAt: serverTimestamp(),
   };
+
+  if (ageBand === '18-plus') profilePatch.ageBand = '18-plus';
 
   if (!snapshot.exists()) {
     Object.assign(profilePatch, {
@@ -203,6 +205,7 @@ export function AuthProvider({ children }) {
   const [profileLoading, setProfileLoading] = useState(false);
   const [progressVersion, setProgressVersion] = useState(0);
   const [authError, setAuthError] = useState('');
+  const pendingGoogleAgeRef = useRef(false);
 
   useEffect(() => {
     if (!services.configured) {
@@ -265,7 +268,9 @@ export function AuthProvider({ children }) {
       }
 
       try {
-        await ensureUserProfile(services.db, nextUser);
+        const declaredAdult = pendingGoogleAgeRef.current;
+        pendingGoogleAgeRef.current = false;
+        await ensureUserProfile(services.db, nextUser, declaredAdult ? { ageBand: '18-plus' } : undefined);
         if (cancelled || revision !== authRevision) return;
         if (canMigrateCache) await migrateLocalProgress(services.db, nextUser);
 
@@ -327,15 +332,28 @@ export function AuthProvider({ children }) {
     };
   }, [services]);
 
-  const signInWithGoogle = useCallback(async () => {
+  const signInWithGoogle = useCallback(async ({ ageBand } = {}) => {
     if (!services.configured) {
       throw new Error('Firebase is not configured yet.');
     }
 
     setAuthError('');
-    const credential = await signInWithPopup(services.auth, services.googleProvider);
-    assertVerifiedEmail(credential.user);
-    return credential;
+    if (ageBand === '18-plus') pendingGoogleAgeRef.current = true;
+    try {
+      const credential = await signInWithPopup(services.auth, services.googleProvider);
+      assertVerifiedEmail(credential.user);
+      if (ageBand === '18-plus') {
+        await setDoc(doc(services.db, 'users', credential.user.uid), {
+          uid: credential.user.uid,
+          ageBand: '18-plus',
+          updatedAt: serverTimestamp(),
+        }, { merge: true });
+      }
+      return credential;
+    } catch (error) {
+      pendingGoogleAgeRef.current = false;
+      throw error;
+    }
   }, [services]);
 
   const requestEmailSignup = useCallback(async ({ email, humanToken, ageBand }) => {

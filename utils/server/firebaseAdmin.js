@@ -11,6 +11,18 @@ import {
 
 const ADMIN_APP_NAME = 'skillbun-admin'
 
+function getConfiguredFirestore(app) {
+  const db = getFirestore(app)
+  try {
+    if (typeof db?.settings === 'function') {
+      db.settings({ preferRest: true })
+    }
+  } catch {
+    // Ignore if already configured
+  }
+  return db
+}
+
 function getAdminApp() {
   try {
     const existingApp = getApps().find((app) => app.name === ADMIN_APP_NAME)
@@ -62,7 +74,7 @@ export function getFirebaseAdminAuth() {
         // marker is finalized. Only that missing account may resume cleanup.
         if (!allowDeleting || error?.code !== 'auth/user-not-found') throw error
         decodedToken = await getAuth(app).verifyIdToken(token, false)
-        const marker = await getFirestore(app).collection('accountDeletions').doc(decodedToken.uid).get()
+        const marker = await getConfiguredFirestore(app).collection('accountDeletions').doc(decodedToken.uid).get()
         const state = marker.data() || {}
         if (!marker.exists || (state.phase !== 'auth' && state.status !== 'complete')) throw error
         const stillMissing = await getAuth(app).getUser(decodedToken.uid).then(
@@ -79,7 +91,7 @@ export function getFirebaseAdminAuth() {
         error.code = 'auth/email-not-verified'
         throw error
       }
-      if (!allowDeleting) await assertAccountActive(getFirestore(app), decodedToken.uid)
+      if (!allowDeleting) await assertAccountActive(getConfiguredFirestore(app), decodedToken.uid)
       return decodedToken
     },
 
@@ -181,14 +193,7 @@ export function getFirebaseAdminFirestore() {
     const app = getAdminApp()
     if (!app) return null
 
-    const db = getFirestore(app)
-    try {
-      db.settings({ preferRest: true })
-    } catch {
-      // Ignore if already configured
-    }
-
-    return db
+    return getConfiguredFirestore(app)
   } catch (err) {
     console.warn('[Firebase Admin Firestore Init Warning]:', err.message)
     return null
